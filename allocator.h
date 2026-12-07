@@ -1,6 +1,9 @@
 #ifndef ALLOCATOR_H
 #define ALLOCATOR_H
 
+#define ALIGNMENT 40
+#define PATTERN_SIZE 5
+
 #include <stddef.h>
 #include <stdint.h>
 
