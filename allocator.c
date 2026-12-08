@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <limits.h>
+#include <string.h>
 
 static uint8_t *heap_base = NULL;
 static size_t total_heap_size = 0;
@@ -403,4 +404,93 @@ void mm_free(void *ptr)
     }
 
     control->free_head = block_offset;
+}
+
+static BlockHeader *get_valid_block(void *ptr)
+{
+    if (heap_base == NULL || ptr == NULL)
+        return NULL;
+
+    uintptr_t heap_address = (uintptr_t)heap_base;
+    uintptr_t ptr_address = (uintptr_t)ptr;
+
+    if (ptr_address < heap_address ||
+        ptr_address >= heap_address + total_heap_size)
+        return NULL;
+
+    size_t header_size = align_up(sizeof(BlockHeader));
+    size_t footer_size = align_up(sizeof(BlockFooter));
+    size_t control_size = align_up(sizeof(HeapControl));
+
+    size_t current = control_size;
+
+    while (current < total_heap_size)
+    {
+        if (current > total_heap_size ||
+            header_size > total_heap_size - current)
+            return NULL;
+
+        BlockHeader *block = (BlockHeader *)(heap_base + current);
+
+        if (block->block_size < header_size + footer_size ||
+            block->block_size % ALIGNMENT != 0 ||
+            block->block_size > total_heap_size - current)
+            return NULL;
+
+        uint8_t *payload = heap_base + current + header_size;
+
+        if ((uintptr_t)payload == ptr_address)
+        {
+            if (block->allocated != 1)
+                return NULL;
+
+            if (block->requested_size == 0 ||
+                block->requested_size > block->block_size - header_size - footer_size)
+                return NULL;
+
+            return block;
+        }
+
+        current += block->block_size;
+    }
+
+    return NULL;
+}
+
+size_t mm_read(void *ptr, size_t offset, void *buf, size_t len)
+{
+    if (ptr == NULL || buf == NULL || len == 0)
+        return 0;
+
+    BlockHeader *block = get_valid_block(ptr);
+
+    if (block == NULL)
+        return 0;
+
+    if (offset > block->requested_size ||
+        len > block->requested_size - offset)
+        return 0;
+
+    memcpy(buf, (uint8_t *)ptr + offset, len);
+
+    return len;
+}
+
+size_t mm_write(void *ptr, size_t offset, const void *src, size_t len)
+{
+    if (ptr == NULL || src == NULL || len == 0)
+        return 0;
+
+    BlockHeader *block = get_valid_block(ptr);
+
+    if (block == NULL)
+        return 0;
+
+    if (offset > block->requested_size ||
+        len > block->requested_size - offset)
+        return 0;
+
+    memcpy((uint8_t *)ptr + offset, src, len);
+
+    return len;
 }
