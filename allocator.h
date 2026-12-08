@@ -7,6 +7,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Move back after done testing
+typedef struct {
+    size_t heap_size;
+    size_t free_head;
+    uint8_t pattern[PATTERN_SIZE];
+} HeapControl;
+
+typedef struct {
+    size_t block_size;
+    size_t next_free;
+    size_t prev_free;
+    int allocated;
+    size_t requested_size;
+} BlockHeader;
+
+typedef struct {
+    size_t block_size;
+} BlockFooter;
+
 int mm_init(uint8_t *heap, size_t heap_size);
 void *mm_malloc(size_t size);
 size_t mm_read(void *ptr, size_t offset, void *buf, size_t len);
