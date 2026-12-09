@@ -8,6 +8,7 @@
 static uint8_t *heap_base = NULL;
 static size_t total_heap_size = 0;
 
+// HELPER FUNCTIONS
 // Rounds size up to the next multiple of alignment, unless it is already a multiple
 static size_t align_up(size_t size)
 {
@@ -24,10 +25,24 @@ static size_t align_up(size_t size)
     return size + adjustment;
 }
 
+// Checksums are calculated using the data itself and recalculated at different points to see if the data has been unknowingly changed, which can be because of corruption
+static uint64_t calculate_checksum(const uint8_t *data, size_t len)
+{
+    uint64_t hash = UINT64_C(14695981039346656037);
+
+    for (size_t i = 0; i < len; i++)
+    {
+        hash ^= data[i];
+        hash *= UINT64_C(1099511628211);
+    }
+
+    return hash;
+}
+
+// Creates the Footer of each block, which stores the size of the Block for use in Backwards Coalescing
 static void write_footer(size_t block_offset, BlockHeader *block)
 {
-    size_t footer_offset =
-        block_offset + block->block_size - sizeof(BlockFooter);
+    size_t footer_offset = block_offset + block->block_size - sizeof(BlockFooter);
 
     BlockFooter *footer =
         (BlockFooter *)(heap_base + footer_offset);
@@ -35,6 +50,73 @@ static void write_footer(size_t block_offset, BlockHeader *block)
     footer->block_size = block->block_size;
 }
 
+// Metadata Validation involving the Header and Footer (checksum is separate)
+static BlockHeader *get_valid_block(void *ptr)
+{
+    if (heap_base == NULL || ptr == NULL)
+        return NULL;
+
+    uintptr_t heap_address = (uintptr_t)heap_base;
+    uintptr_t ptr_address = (uintptr_t)ptr;
+
+    if (ptr_address < heap_address ||
+        ptr_address >= heap_address + total_heap_size)
+        return NULL;
+
+    size_t header_size = align_up(sizeof(BlockHeader));
+    size_t footer_size = align_up(sizeof(BlockFooter));
+    size_t control_size = align_up(sizeof(HeapControl));
+
+    size_t current = control_size;
+
+    while (current < total_heap_size)
+    {
+        if (current > total_heap_size ||
+            header_size > total_heap_size - current)
+            return NULL;
+
+        BlockHeader *block = (BlockHeader *)(heap_base + current);
+
+        //printf("Block offset: %zu\n", current);
+        //printf("Block size: %zu\n", block->block_size);
+        //printf("Allocated: %d\n", block->allocated);
+        //printf("Damaged: %d\n", block->damaged);
+
+        if (block->block_size < header_size + footer_size ||
+            block->block_size % ALIGNMENT != 0 ||
+            block->block_size > total_heap_size - current)
+            return NULL;
+
+        size_t footer_offset = current + (block->block_size) - sizeof(BlockFooter);
+        BlockFooter *footer = (BlockFooter *)(heap_base + footer_offset);
+
+        //printf("Footer size: %zu\n", footer->block_size);
+
+        if (block->block_size != footer->block_size){
+            return NULL;
+        }
+
+        uint8_t *payload = heap_base + current + header_size;
+
+        if ((uintptr_t)payload == ptr_address)
+        {
+            if (block->allocated != 1 || block->damaged != 0)
+                return NULL;
+
+            if (block->requested_size == 0 ||
+                block->requested_size > block->block_size - header_size - footer_size)
+                return NULL;
+
+            return block;
+        }
+
+        current += block->block_size;
+    }
+
+    return NULL;
+}
+
+// MAIN FUNCTIONS
 int mm_init(uint8_t *heap, size_t heap_size)
 {
     if (heap == NULL || heap_size < PATTERN_SIZE){
@@ -97,6 +179,8 @@ int mm_init(uint8_t *heap, size_t heap_size)
     first->prev_free = SIZE_MAX;
     first->allocated = 0; 
     first->requested_size = 0;
+    first->damaged = 0;
+    first->checksum = 0;
 
     write_footer(control_size, first);
 
@@ -192,12 +276,15 @@ void *mm_malloc(size_t size)
 
         BlockHeader *new_block = (BlockHeader *)(heap_base + new_offset);
 
-        new_block -> block_size = remaining_size;
-        new_block -> allocated = 0;
-        new_block -> requested_size = 0;
+        new_block->block_size = remaining_size;
+        new_block->allocated = 0;
+        new_block->requested_size = 0;
 
-        new_block -> next_free = next_offset;
-        new_block -> prev_free = previous_offset;
+        new_block->checksum = 0;
+        new_block->damaged = 0;
+
+        new_block->next_free = next_offset;
+        new_block->prev_free = previous_offset;
 
         if (previous_offset == SIZE_MAX){
             control->free_head = new_offset;
@@ -252,6 +339,9 @@ void *mm_malloc(size_t size)
     block->next_free = SIZE_MAX;
     block->prev_free = SIZE_MAX;
 
+    block->checksum = calculate_checksum(heap_base + current + header_size, size);
+    block->damaged = 0;
+
     // Return the address of the payload.
 
     return heap_base + current + header_size;
@@ -259,15 +349,15 @@ void *mm_malloc(size_t size)
 
 void mm_free(void *ptr)
 {
-
-    if (ptr == NULL || heap_base == NULL)
+    if (ptr == NULL || heap_base == NULL) // Validate the argument and global variable
         return;
 
-    HeapControl *control = (HeapControl *)heap_base;
+    HeapControl *control = (HeapControl *)heap_base; // Get HeapControl
 
-    // Find the Block using supplied pointer
+    // Find the Block using supplied pointer + validation
     size_t header_size = align_up(sizeof(BlockHeader));
     size_t footer_size = align_up(sizeof(BlockFooter));
+    size_t first_block_offset = align_up(sizeof(HeapControl));
 
     uintptr_t heap_address = (uintptr_t)heap_base;
     uintptr_t ptr_address = (uintptr_t)ptr;
@@ -275,75 +365,82 @@ void mm_free(void *ptr)
     if (ptr_address < heap_address || ptr_address >= heap_address + total_heap_size)
         return;
 
-    size_t block_offset =
-        (size_t)(ptr_address - heap_address) - header_size;
-
-    size_t first_block_offset = align_up(sizeof(HeapControl));
+    size_t block_offset = (size_t)(ptr_address - heap_address) - header_size;
 
     if (block_offset < first_block_offset ||
         block_offset % ALIGNMENT != 0)
         return;
 
-    uint8_t *block_start = (uint8_t *)ptr - header_size;
-    BlockHeader *block = (BlockHeader *)block_start;
+    BlockHeader *block = get_valid_block(ptr);
 
-    if (block->allocated != 1 ||
-        block->block_size < header_size + footer_size + ALIGNMENT ||
-        block->block_size % ALIGNMENT != 0 ||
-        block->block_size > total_heap_size - block_offset)
+    if (block == NULL){
         return;
+    }
+
+    if (block->checksum != calculate_checksum(
+            (uint8_t *)ptr, block->requested_size))
+    {
+        block->damaged = 1;
+        return;
+    }
 
     // Mark the block as free
-
     block->allocated = 0;
-    block-> requested_size = 0;
+    block->requested_size = 0;
 
-    // Coalescing (in the case of previous block)
-
+    // Backwards Coalescing
     if (block_offset > first_block_offset){
+
+        // Attempts to find the footer of the previous block
         BlockFooter *previous_footer = (BlockFooter *)(heap_base + block_offset - sizeof(BlockFooter));
 
+        // Takes the size of the previous block from the footer
         size_t previous_size = previous_footer->block_size;
 
         if (previous_size >= header_size + footer_size + ALIGNMENT &&
             previous_size % ALIGNMENT == 0 &&
             previous_size <= block_offset - first_block_offset){
+            
             // Calculate where previous block starts
-
             size_t previous_offset = block_offset - previous_size;
 
             BlockHeader *previous = (BlockHeader *)(heap_base + previous_offset);
 
-            if (previous->block_size == previous_size && previous->allocated == 0){
-                if (previous->prev_free == SIZE_MAX){
+            // Coalesce after verifications and if the previous block is free
+            if (previous->block_size == previous_size && 
+                previous->allocated == 0 &&
+                previous->damaged == 0){
+                
+                // Delinking the block to-be-merged
+                if (previous->prev_free == SIZE_MAX){ 
                     control->free_head = previous->next_free;
                 }
-                else{
-                        BlockHeader *preceding = (BlockHeader *)(heap_base + previous->prev_free);
+                else{ 
+                    BlockHeader *preceding = (BlockHeader *)(heap_base + previous->prev_free);
 
-                        preceding->next_free = previous->next_free;
+                    preceding->next_free = previous->next_free;
                 }
-                if (previous->next_free != SIZE_MAX){
+                if (previous->next_free != SIZE_MAX){ 
                     BlockHeader *after = (BlockHeader *)(heap_base + previous->next_free);
 
                     after->prev_free = previous->prev_free;
                 }
 
-                // Merge the previous block with the current block.
+                // Merge the previous block with the current block
                 previous->block_size += block->block_size;
 
-                // The merged block now starts at the previous block's offset.
+                // The merged block now starts at the previous block's offset
                 block = previous;
                 block_offset = previous_offset;
 
-                // Write a new footer for the merged block.
+                // Write a new footer for the merged block
                 write_footer(block_offset, block);
 
             }
         }
     }
 
-    // Coalescing (in the case of the next block)
+    // Forward Coalescing
 
     size_t next_offset = block_offset + block->block_size;
 
@@ -354,11 +451,12 @@ void mm_free(void *ptr)
             (BlockHeader *)(heap_base + next_offset);
 
         if (next_block->block_size >= header_size + footer_size + ALIGNMENT &&
-        next_block->block_size % ALIGNMENT == 0 &&
-        next_block->block_size <= total_heap_size - next_offset){
-            if (next_block->allocated == 0) {
-            // The next physical block is free.
+            next_block->block_size % ALIGNMENT == 0 &&
+            next_block->block_size <= total_heap_size - next_offset){
 
+            if (next_block->allocated == 0 &&
+                next_block->damaged == 0) {
+            // Next block is free and is to be merged, delink the next block
             size_t previous_free = next_block->prev_free;
             size_t following_free = next_block->next_free;
 
@@ -377,16 +475,17 @@ void mm_free(void *ptr)
                 following->prev_free = previous_free;
             }
 
-            // Merging the sizes
+            // Merging the sizes, in this case the offset goes unchanged.
             block->block_size += next_block->block_size;
 
+            // Write footer
             write_footer(block_offset, block);
             }
         }
     }
 
+    // Overwrite what was in the data block with the 5 byte pattern
     size_t payload_capacity = block->block_size - header_size - footer_size;
-
     uint8_t *payload = heap_base + block_offset + header_size;
 
     for (size_t i = 0; i < payload_capacity; i++)
@@ -394,9 +493,11 @@ void mm_free(void *ptr)
         payload[i] = control->pattern[i % PATTERN_SIZE];
     }
 
+    // Insert the new free block at the start of the linked list
     block->prev_free = SIZE_MAX;
     block->next_free = control->free_head;
 
+    // Updates the original head of the linked lists previous pointer
     if (control->free_head != SIZE_MAX) {
         BlockHeader *old_head = (BlockHeader *)(heap_base + control->free_head);
 
@@ -404,57 +505,6 @@ void mm_free(void *ptr)
     }
 
     control->free_head = block_offset;
-}
-
-static BlockHeader *get_valid_block(void *ptr)
-{
-    if (heap_base == NULL || ptr == NULL)
-        return NULL;
-
-    uintptr_t heap_address = (uintptr_t)heap_base;
-    uintptr_t ptr_address = (uintptr_t)ptr;
-
-    if (ptr_address < heap_address ||
-        ptr_address >= heap_address + total_heap_size)
-        return NULL;
-
-    size_t header_size = align_up(sizeof(BlockHeader));
-    size_t footer_size = align_up(sizeof(BlockFooter));
-    size_t control_size = align_up(sizeof(HeapControl));
-
-    size_t current = control_size;
-
-    while (current < total_heap_size)
-    {
-        if (current > total_heap_size ||
-            header_size > total_heap_size - current)
-            return NULL;
-
-        BlockHeader *block = (BlockHeader *)(heap_base + current);
-
-        if (block->block_size < header_size + footer_size ||
-            block->block_size % ALIGNMENT != 0 ||
-            block->block_size > total_heap_size - current)
-            return NULL;
-
-        uint8_t *payload = heap_base + current + header_size;
-
-        if ((uintptr_t)payload == ptr_address)
-        {
-            if (block->allocated != 1)
-                return NULL;
-
-            if (block->requested_size == 0 ||
-                block->requested_size > block->block_size - header_size - footer_size)
-                return NULL;
-
-            return block;
-        }
-
-        current += block->block_size;
-    }
-
-    return NULL;
 }
 
 size_t mm_read(void *ptr, size_t offset, void *buf, size_t len)
@@ -470,6 +520,11 @@ size_t mm_read(void *ptr, size_t offset, void *buf, size_t len)
     if (offset > block->requested_size ||
         len > block->requested_size - offset)
         return 0;
+
+    if (block->checksum != calculate_checksum((uint8_t *)ptr, block->requested_size)){
+        block->damaged = 1;
+        return 0;
+    }
 
     memcpy(buf, (uint8_t *)ptr + offset, len);
 
@@ -490,7 +545,14 @@ size_t mm_write(void *ptr, size_t offset, const void *src, size_t len)
         len > block->requested_size - offset)
         return 0;
 
+    if (block->checksum != calculate_checksum((uint8_t *)ptr, block->requested_size)){
+        block->damaged = 1;
+        return 0;
+    }
+
     memcpy((uint8_t *)ptr + offset, src, len);
+
+    block->checksum = calculate_checksum((uint8_t *)ptr, block->requested_size);
 
     return len;
 }

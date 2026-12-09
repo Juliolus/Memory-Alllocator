@@ -20,6 +20,8 @@ typedef struct {
     size_t prev_free;
     int allocated;
     size_t requested_size;
+    uint64_t checksum;
+    int damaged;
 } BlockHeader;
 
 typedef struct {
