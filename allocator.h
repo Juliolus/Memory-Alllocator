@@ -7,7 +7,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Move back after done testing
 typedef struct {
     size_t heap_size;
     size_t free_head;

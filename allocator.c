@@ -483,9 +483,6 @@ void *mm_realloc(void *ptr, size_t new_size)
     if (block == NULL)
         return NULL;
 
-    if (new_size == block->requested_size)
-        return ptr;
-
     if (block->checksum != calculate_checksum(
         (uint8_t *)ptr, block->requested_size))
     {
@@ -493,11 +490,18 @@ void *mm_realloc(void *ptr, size_t new_size)
         return NULL;
     }
 
+    if (new_size == block->requested_size)
+        return ptr;
+
     HeapControl *control = (HeapControl *)heap_base;
 
     size_t header_size = align_up(sizeof(BlockHeader));
     size_t footer_size = align_up(sizeof(BlockFooter));
     size_t new_payload_size = align_up(new_size);
+
+    if (new_payload_size == SIZE_MAX ||
+    new_payload_size > SIZE_MAX - header_size - footer_size)
+        return NULL;
 
     size_t new_block_size = new_payload_size + footer_size + header_size;
 
@@ -506,135 +510,112 @@ void *mm_realloc(void *ptr, size_t new_size)
 
     size_t block_offset = (uint8_t *)block - heap_base;
 
-    if (new_block_size > old_block_size){
-        // Grow in Place: If the following block is free, absorb part or all of it if large enough
+    if (new_block_size > old_block_size){// Grow in Place: If the following block is free, absorb part or all of it if large enough
+
         size_t next_offset = block_offset + block->block_size;
 
-        if (next_offset >= total_heap_size ||
-        !valid_block_at(next_offset)) {
-            return NULL;
-        }
+        if (next_offset < total_heap_size &&
+        valid_block_at(next_offset)) {
 
-        BlockHeader *next_block =
-        (BlockHeader *)(heap_base + next_offset);
+            BlockHeader *next_block = (BlockHeader *)(heap_base + next_offset);
 
-        if (next_block->allocated != 0 ||
-        next_block->damaged != 0) {
-            return NULL;
-        }
+            if (next_block->allocated == 0 && next_block->damaged == 0) 
+            {
+                size_t combined_size = block->block_size + next_block->block_size;
 
-        size_t combined_size = block->block_size + next_block->block_size;
+                if (combined_size >= new_block_size) {
 
-        if (combined_size < new_block_size) {
-            return NULL;
-        }
+                    // Unlink the next free block
+                    size_t previous_free = next_block->prev_free;
+                    size_t following_free = next_block->next_free;
 
-        printf("Requested block size: %zu\n", new_block_size);
-        printf("Original block size: %zu\n", old_block_size);
-        printf("Next block offset: %zu\n", next_offset);
-        printf("Next block valid: %d\n", valid_block_at(next_offset));
-
-        // Unlink the next free block
-        size_t previous_free = next_block->prev_free;
-        size_t following_free = next_block->next_free;
-
-        int prev_valid = valid_free_link(previous_free, next_offset, 1);
-        int next_valid = valid_free_link(following_free, next_offset, 0);
-        int head_valid = previous_free != SIZE_MAX ||
-                 control->free_head == next_offset;
-
-        printf("Previous link valid: %d\n", prev_valid);
-        printf("Next link valid: %d\n", next_valid);
-        printf("Head valid: %d\n", head_valid);
-        printf("Next block allocated: %d\n", next_block->allocated);
-        printf("Next block damaged: %d\n", next_block->damaged);
-
-        // Links must be valid before merging
-        if (valid_free_link(next_block->prev_free, next_offset, 1) &&
-            valid_free_link(next_block->next_free, next_offset, 0) &&
-            (previous_free != SIZE_MAX || control->free_head == next_offset)){
+                    // Links must be valid before merging
+                    if (valid_free_link(next_block->prev_free, next_offset, 1) &&
+                        valid_free_link(next_block->next_free, next_offset, 0) &&
+                        (previous_free != SIZE_MAX || control->free_head == next_offset)){
                     
-            // Delinking from free list
-            if (previous_free != SIZE_MAX){
-                BlockHeader *previous = (BlockHeader *)(heap_base + previous_free);
+                        // Delinking from free list
+                        if (previous_free != SIZE_MAX){
+                            BlockHeader *previous = (BlockHeader *)(heap_base + previous_free);
 
-                previous->next_free = following_free;
+                            previous->next_free = following_free;
+                        }
+                        else{
+                            control->free_head = following_free;
+                        }
+
+                        if (following_free != SIZE_MAX){
+                            BlockHeader *following = (BlockHeader *)(heap_base + following_free);
+
+                            following->prev_free = previous_free;
+                        }
+                    }
+
+                    if (combined_size - new_block_size >= header_size + footer_size + ALIGNMENT){
+                        // Split
+
+                        block->block_size = new_block_size;
+                        block->requested_size = new_size;
+
+                        for (size_t i = old_requested_size; i < new_size; i++) {
+                            ((uint8_t *)ptr)[i] = control->pattern[((size_t)((uint8_t *)ptr - heap_base) + i)% PATTERN_SIZE];
+                        }
+
+                        block->checksum = calculate_checksum(
+                            (uint8_t *)ptr, new_size
+                        );
+
+                        write_footer(block_offset, block);
+
+                        size_t new_offset = block_offset + new_block_size;
+                        size_t remainder_size = combined_size - new_block_size;
+
+                        BlockHeader *new_block = (BlockHeader *)(heap_base + new_offset);
+
+                        new_block->block_size = remainder_size;
+                        new_block->allocated = 0;
+                        new_block->requested_size = 0;
+                        new_block->checksum = 0;
+                        new_block->damaged = 0;
+
+                        write_footer(new_offset, new_block);
+
+                        // Insert new free block into free list
+                        new_block->prev_free = SIZE_MAX;
+                        new_block->next_free = control->free_head;
+
+                        if (control->free_head != SIZE_MAX) {
+                            BlockHeader *old_head = (BlockHeader *)(heap_base + control->free_head);
+
+                            old_head->prev_free = new_offset;
+                        }
+
+                        control->free_head = new_offset;
+
+                        coalesce_forward(new_offset);
+                    }
+                    else{
+                        // No Split, simply update the original block's size
+                        block->block_size = combined_size;
+                        block->requested_size = new_size;
+
+                        for (size_t i = old_requested_size; i < new_size; i++) {
+                            ((uint8_t *)ptr)[i] = control->pattern[((size_t)((uint8_t *)ptr - heap_base) + i)% PATTERN_SIZE];
+                        }
+
+                        block->checksum = calculate_checksum(
+                            (uint8_t *)ptr, new_size
+                        );
+
+                        write_footer(block_offset, block);
+                    }
+                    return ptr;
+                    
+                }
             }
-            else{
-                control->free_head = following_free;
-            }
-
-            if (following_free != SIZE_MAX){
-                BlockHeader *following = (BlockHeader *)(heap_base + following_free);
-
-                following->prev_free = previous_free;
-            }
-            }
-
-        if (combined_size - new_block_size >= header_size + footer_size + ALIGNMENT){
-            // Split
-
-            block->block_size = new_block_size;
-            block->requested_size = new_size;
-
-            for (size_t i = old_requested_size; i < new_size; i++) {
-                ((uint8_t *)ptr)[i] = control->pattern[((size_t)((uint8_t *)ptr - heap_base) + i)% PATTERN_SIZE];
-            }
-
-            block->checksum = calculate_checksum(
-                (uint8_t *)ptr, new_size
-            );
-
-            write_footer(block_offset, block);
-
-            size_t new_offset = block_offset + new_block_size;
-            size_t remainder_size = combined_size - new_block_size;
-
-            BlockHeader *new_block = (BlockHeader *)(heap_base + new_offset);
-
-            new_block->block_size = remainder_size;
-            new_block->allocated = 0;
-            new_block->requested_size = 0;
-            new_block->checksum = 0;
-            new_block->damaged = 0;
-
-            write_footer(new_offset, new_block);
-
-            // Insert new free block into free list
-            new_block->prev_free = SIZE_MAX;
-            new_block->next_free = control->free_head;
-
-            if (control->free_head != SIZE_MAX) {
-                BlockHeader *old_head = (BlockHeader *)(heap_base + control->free_head);
-
-                old_head->prev_free = new_offset;
-            }
-
-            control->free_head = new_offset;
-
-            coalesce_forward(new_offset);
-        }
-        else{
-            // No Split, simply update the original block's size
-            block->block_size = combined_size;
-            printf("Combined size: %zu\n", combined_size);
-            block->requested_size = new_size;
-
-            for (size_t i = old_requested_size; i < new_size; i++) {
-                ((uint8_t *)ptr)[i] = control->pattern[((size_t)((uint8_t *)ptr - heap_base) + i)% PATTERN_SIZE];
-            }
-
-            block->checksum = calculate_checksum(
-                (uint8_t *)ptr, new_size
-            );
-
-            write_footer(block_offset, block);
-        }
-        return ptr;
+        }        
     }
-    else if (new_block_size < old_block_size)
-    {
-        // Shrink - reduce block size and create a remainder free block if there is enough space
+    else if (new_block_size < old_block_size){// Shrink - reduce block size and create a remainder free block if there is enough space
         size_t remainder_size = old_block_size - new_block_size;
 
         if (remainder_size >= header_size + footer_size + ALIGNMENT){ 
@@ -700,17 +681,29 @@ void *mm_realloc(void *ptr, size_t new_size)
         return ptr;
     }
 
-    // Move: Allocate a new block, copy existing data and then release the original
-    printf("Attempting fallback allocation\n");
+    // (Not implemented yet) Move: Allocate a new block, copy existing data and then release the original
     void *new_ptr = mm_malloc(new_size);
 
     if (new_ptr == NULL)
         return NULL;
 
-    // Preserve the original contents.
+    // Copy the original data into the new allocation.
     memcpy(new_ptr, ptr, old_requested_size);
 
-    // Release the old allocation.
+    // Update the new block's checksum after changing its payload.
+    BlockHeader *new_block = get_valid_block(new_ptr);
+
+    if (new_block == NULL) {
+        mm_free(new_ptr);
+        return NULL;
+    }
+
+    new_block->checksum = calculate_checksum(
+        (const uint8_t *)new_ptr,
+        new_size
+    );
+
+    // Only free the original allocation after copying succeeds.
     mm_free(ptr);
 
     return new_ptr;
