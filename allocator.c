@@ -77,11 +77,6 @@ static BlockHeader *get_valid_block(void *ptr)
 
         BlockHeader *block = (BlockHeader *)(heap_base + current);
 
-        //printf("Block offset: %zu\n", current);
-        //printf("Block size: %zu\n", block->block_size);
-        //printf("Allocated: %d\n", block->allocated);
-        //printf("Damaged: %d\n", block->damaged);
-
         if (block->block_size < header_size + footer_size ||
             block->block_size % ALIGNMENT != 0 ||
             block->block_size > total_heap_size - current)
@@ -89,8 +84,6 @@ static BlockHeader *get_valid_block(void *ptr)
 
         size_t footer_offset = current + (block->block_size) - sizeof(BlockFooter);
         BlockFooter *footer = (BlockFooter *)(heap_base + footer_offset);
-
-        //printf("Footer size: %zu\n", footer->block_size);
 
         if (block->block_size != footer->block_size){
             return NULL;
@@ -155,6 +148,7 @@ static int valid_block_at(size_t offset)
     return 1;
 }
 
+// Checks if an offset leads to an allocated and undamaged location
 static int valid_free_link(size_t offset, size_t expected_offset, int check_next)
 {
     if (offset == SIZE_MAX)
@@ -681,7 +675,7 @@ void *mm_realloc(void *ptr, size_t new_size)
         return ptr;
     }
 
-    // (Not implemented yet) Move: Allocate a new block, copy existing data and then release the original
+    // Move: Allocate a new block, copy existing data and then release the original
     void *new_ptr = mm_malloc(new_size);
 
     if (new_ptr == NULL)
@@ -743,6 +737,15 @@ void mm_free(void *ptr){
     {
         block->damaged = 1;
         return;
+    }
+
+    size_t released_size = block->requested_size;
+    uint8_t *payload = (uint8_t *)ptr;
+
+    for (size_t i = 0; i < released_size; i++)
+    {
+        payload[i] = control->pattern[((size_t)(payload - heap_base) + i) % PATTERN_SIZE
+        ];
     }
 
     // Mark the block as free
@@ -807,15 +810,6 @@ void mm_free(void *ptr){
 
     // Forward Coalescing
     coalesce_forward(block_offset);
-
-    // Overwrite what was in the data block with the 5 byte pattern
-    size_t payload_capacity = block->block_size - header_size - footer_size;
-    uint8_t *payload = heap_base + block_offset + header_size;
-
-    for (size_t i = 0; i < payload_capacity; i++)
-    {
-        payload[i] = control->pattern[i % PATTERN_SIZE];
-    }
 
     // Insert the new free block at the start of the linked list
     block->prev_free = SIZE_MAX;
